@@ -10,10 +10,19 @@ const source = readFileSync(new URL('../portal/static/js/interpreter-booth.js', 
   .replace(/^import .* from '\.\/mic-activity.js'\r?\n/, '')
   .replace('boot().catch((error) => {', 'Promise.resolve().catch((error) => {')
 
-function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } = {}) {
+function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }), clipboard, execCommand = () => false, listenerUrl = 'https://example.test/listener', createTextarea = (tag) => ({ tagName: tag, style: {}, focus() {}, select() {}, remove() { this.removed = true } }), appendTextarea } = {}) {
   const timers = new Map()
   const sockets = []
   const events = []
+  const copyButton = { textContent: 'Copy', handlers: {}, addEventListener(type, fn) { this.handlers[type] = fn } }
+  const listenerUrlDisplay = { textContent: listenerUrl }
+  const textareas = []
+  const elements = {
+    'interpreter-portal': { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } },
+    'copy-listener-url': copyButton,
+    'listener-url-display': listenerUrlDisplay,
+  }
+  const body = { appendChild(element) { textareas.push(element); appendTextarea?.(element) } }
   let timerId = 0
   class Socket {
     static OPEN = 1
@@ -26,13 +35,17 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
   }
   const context = vm.createContext({
     console, URL, Promise, WebSocket: Socket, createBackoff, finalCloseMessage, micIsActive, watchMicTracks,
-    document: { getElementById: (id) => id === 'interpreter-portal'
-      ? { dataset: { boothId: 'test-1-en', eventSlug: 'test', roomId: '1' } } : null },
+    document: {
+      getElementById: (id) => elements[id] || null,
+      createElement: createTextarea,
+      body,
+      execCommand,
+    },
     localStorage: { getItem: () => null },
     window: { location: { protocol: 'https:', host: 'example.test' } },
     setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId },
     clearTimeout: (id) => timers.delete(id),
-    navigator: { mediaDevices: { getUserMedia } },
+    navigator: { mediaDevices: { getUserMedia }, ...(clipboard === undefined ? {} : { clipboard }) },
     events,
   })
   vm.runInContext(source + `
@@ -48,9 +61,125 @@ function harness({ getUserMedia = async () => ({ getAudioTracks: () => [] }) } =
     stopLiveIngest = async () => { events.push('publish-stopped'); state.ingestConnected = false; };
     renderMicControls = () => {};
     startMicMeter = () => {};
-    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream };
+    globalThis.api = { state, connectWebSocket, reconnectBackoff, watchMicDevice, currentMicActive, ensureMicStream, copyListenerUrl };
   `, context)
-  return { ...context.api, timers, sockets, events }
+  return { ...context.api, timers, sockets, events, copyButton, listenerUrlDisplay, textareas }
+}
+
+// Exercise the production listener URL copy routine with controlled clipboard, DOM and timers.
+{
+  const copied = []
+  const modern = harness({ clipboard: { writeText: async (text) => copied.push(text) } })
+  await modern.copyListenerUrl()
+  assert.deepEqual(copied, ['https://example.test/listener'])
+  assert.equal(modern.copyButton.textContent, 'Copied!')
+
+  let fallbackCalls = 0
+  const missing = harness({ execCommand: (command) => { fallbackCalls++; return command === 'copy' } })
+  await missing.copyListenerUrl()
+  assert.equal(fallbackCalls, 1, 'missing Clipboard API uses execCommand')
+  assert.equal(missing.textareas[0].value, 'https://example.test/listener')
+  assert.equal(missing.textareas[0].removed, true, 'fallback textarea is cleaned up')
+  assert.equal(missing.copyButton.textContent, 'Copied!')
+
+  const rejection = new Error('denied')
+  const logged = []
+  const rejected = harness({
+    clipboard: { writeText: async () => { throw rejection } },
+    execCommand: () => true,
+  })
+  const originalError = console.error
+  console.error = (...args) => logged.push(args)
+  try {
+    await rejected.copyListenerUrl()
+  } finally {
+    console.error = originalError
+  }
+  assert.equal(logged.length, 1)
+  assert.match(logged[0][0], /copying the listener URL/)
+  assert.equal(logged[0][1], rejection)
+  assert.equal(rejected.copyButton.textContent, 'Copied!')
+
+  const failedLogs = []
+  const failed = harness({
+    clipboard: { writeText: async () => { throw new Error('denied') } },
+    execCommand: () => { throw new Error('blocked') },
+  })
+  const previousError = console.error
+  console.error = (...args) => failedLogs.push(args)
+  try {
+    await failed.copyListenerUrl()
+  } finally {
+    console.error = previousError
+  }
+  assert.equal(failed.copyButton.textContent, 'Copy failed')
+  assert.equal(failed.textareas[0].removed, true)
+  assert.equal(failedLogs.length, 2, 'both failed methods are logged with context')
+  const failureTimer = [...failed.timers.values()][0]
+  failureTimer.fn()
+  assert.equal(failed.copyButton.textContent, 'Copy')
+
+  const empty = harness({ listenerUrl: '' })
+  await empty.copyListenerUrl()
+  assert.equal(empty.copyButton.textContent, 'Copy')
+  assert.equal(empty.textareas.length, 0)
+}
+
+{
+  const setupError = new Error('textarea creation blocked')
+  const failedSetup = harness({ createTextarea: () => { throw setupError } })
+  const logged = []
+  const previousError = console.error
+  console.error = (...args) => logged.push(args)
+  try {
+    await failedSetup.copyListenerUrl()
+  } finally {
+    console.error = previousError
+  }
+  assert.equal(failedSetup.copyButton.textContent, 'Copy failed')
+  assert.equal(failedSetup.textareas.length, 0)
+  assert.equal(logged.length, 1)
+  assert.match(logged[0][0], /execCommand fallback/)
+  assert.equal(logged[0][1], setupError)
+
+  const appendFailed = harness({ appendTextarea: () => { throw new Error('append blocked') } })
+  const appendLog = console.error
+  console.error = () => {}
+  try {
+    await appendFailed.copyListenerUrl()
+  } finally {
+    console.error = appendLog
+  }
+  assert.equal(appendFailed.copyButton.textContent, 'Copy failed')
+  assert.equal(appendFailed.textareas[0].removed, true, 'a textarea created before append failure is removed')
+}
+
+{
+  let resolveFirst
+  let calls = 0
+  const repeated = harness({ clipboard: { writeText: () => new Promise((resolve) => {
+    calls++
+    if (calls === 1) resolveFirst = resolve
+    else resolve()
+  }) } })
+  const first = repeated.copyListenerUrl()
+  await repeated.copyListenerUrl()
+  assert.equal(repeated.copyButton.textContent, 'Copied!', 'newer completion sets feedback')
+  resolveFirst()
+  await first
+  assert.equal(repeated.copyButton.textContent, 'Copied!', 'older completion cannot overwrite newer feedback')
+
+  repeated.listenerUrlDisplay.textContent = 'https://example.test/another-listener'
+  const staleTimer = [...repeated.timers.values()][0]
+  const latest = repeated.copyListenerUrl()
+  assert.equal(repeated.copyButton.textContent, 'Copied!', 'stale timer cannot reset newer feedback')
+  staleTimer.fn()
+  assert.equal(repeated.copyButton.textContent, 'Copied!', 'cleared timer cannot reset the latest click feedback')
+  await latest
+  const [newestTimerId, newestTimer] = [...repeated.timers.entries()].at(-1)
+  newestTimer.fn()
+  assert.equal(repeated.copyButton.textContent, 'Copy')
+  assert.ok(newestTimerId)
 }
 
 const h = harness()

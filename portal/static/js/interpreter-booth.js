@@ -111,6 +111,8 @@ let micAudioCtx = null
 let micAnalyser = null
 let loopbackRecorder = null
 let loopbackAudio = null
+let listenerCopyAttempt = 0
+let listenerCopyResetTimer = null
 
 
 boot().catch((error) => {
@@ -411,16 +413,7 @@ function bindEventHandlers() {
   }
 
   if (elements.copyListenerUrl) {
-    elements.copyListenerUrl.addEventListener('click', () => {
-      const url = elements.listenerUrlDisplay.textContent
-      if (!url) return
-      navigator.clipboard.writeText(url).then(() => {
-        elements.copyListenerUrl.textContent = 'Copied!'
-        setTimeout(() => {
-          elements.copyListenerUrl.textContent = 'Copy'
-        }, 2000)
-      }).catch(() => {})
-    })
+    elements.copyListenerUrl.addEventListener('click', () => { copyListenerUrl() })
   }
 
   document.addEventListener('keydown', (event) => {
@@ -460,6 +453,54 @@ function bindEventHandlers() {
       wsSend({ type: 'booth:leave' })
     }
   })
+}
+
+async function copyListenerUrl() {
+  const button = elements.copyListenerUrl
+  const url = elements.listenerUrlDisplay?.textContent
+  if (!button) return
+
+  const attempt = ++listenerCopyAttempt
+  clearTimeout(listenerCopyResetTimer)
+  if (!url) {
+    button.textContent = 'Copy'
+    return
+  }
+
+  let copied = false
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(url)
+      copied = true
+    } catch (error) {
+      console.error('navigator.clipboard.writeText rejected while copying the listener URL; trying execCommand fallback', error)
+    }
+  }
+
+  if (!copied) {
+    let textarea = null
+    try {
+      textarea = document.createElement('textarea')
+      textarea.value = url
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.focus()
+      textarea.select()
+      copied = document.execCommand('copy')
+      if (!copied) console.error('execCommand("copy") did not succeed while copying the listener URL')
+    } catch (error) {
+      console.error('Could not copy the listener URL with execCommand fallback', error)
+    } finally {
+      textarea?.remove()
+    }
+  }
+
+  if (attempt !== listenerCopyAttempt) return
+  button.textContent = copied ? 'Copied!' : 'Copy failed'
+  listenerCopyResetTimer = setTimeout(() => {
+    if (attempt === listenerCopyAttempt) button.textContent = 'Copy'
+  }, 2000)
 }
 
 // ── Preflight checks ──────────────────────────────────────────────────────────
